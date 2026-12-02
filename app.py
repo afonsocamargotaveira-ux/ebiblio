@@ -31,6 +31,9 @@ TIMEOUT = 30
 MAX_CLAUSES = 6  # limite de alternativas (OU) enviadas às fontes sem parênteses
 
 
+SEM_RESUMO = "Resumo não disponível na fonte."
+
+
 class ErroBusca(Exception):
     """Erro com mensagem que pode ser mostrada ao usuário."""
 
@@ -342,13 +345,14 @@ def buscar_semantic(arvore, ini, fim, n, chave) -> list[Obra]:
     return obras
 
 
-def buscar_crossref(arvore, ini, fim, n, email) -> list[Obra]:
+def buscar_crossref(arvore, ini, fim, n, email, prefixo="", fonte="Crossref") -> list[Obra]:
     listas = []
     for incluir, excluir in validar(arvore):
         # O Crossref não aceita operadores: busca os termos e filtra as exclusões aqui.
         params = {
             "query.bibliographic": " ".join(sorted(incluir)),
-            "filter": f"from-pub-date:{ini},until-pub-date:{fim}",
+            "filter": f"from-pub-date:{ini},until-pub-date:{fim}"
+                      + (f",prefix:{prefixo}" if prefixo else ""),
             "rows": min(n, 100),
         }
         if email:
@@ -369,13 +373,24 @@ def buscar_crossref(arvore, ini, fim, n, email) -> list[Obra]:
                 veiculo=limpar((it.get("container-title") or [""])[0]),
                 tipo="Livro" if "book" in it.get("type", "") else "",
                 doi=limpar_doi(it.get("DOI")),
-                fontes=["Crossref"],
+                fontes=[fonte],
             )
             texto = normalizar(f"{obra.titulo} {obra.resumo}")
             if not any(atende(("termo", t), texto) for t in excluir):
                 obras.append(obra)
         listas.append(obras)
     return intercalar(listas)
+
+
+def buscar_scielo(arvore, ini, fim, n, email) -> list[Obra]:
+    """Artigos com DOI da SciELO (prefixo 10.1590), consultados pelo Crossref, sem chave."""
+    return buscar_crossref(arvore, ini, fim, n, email, prefixo="10.1590", fonte="SciELO")
+
+
+def link_scielo(expressao: str) -> str:
+    """Abre a mesma expressão no buscador do próprio site da SciELO."""
+    q = montar(analisar(expressao), " AND ", " OR ", "NOT ")
+    return "https://search.scielo.org/?" + urlencode({"q": q, "lang": "pt"})
 
 
 def buscar_livros(arvore, ini, fim, n, chave) -> list[Obra]:
@@ -418,6 +433,7 @@ FONTES = {
     "Google Scholar": (buscar_scholar, "SERPAPI_KEY", True),
     "OpenAlex": (buscar_openalex, "OPENALEX_KEY", True),
     "Crossref": (buscar_crossref, "CROSSREF_EMAIL", False),
+    "SciELO": (buscar_scielo, "CROSSREF_EMAIL", False),
     "Semantic Scholar": (buscar_semantic, "SEMANTIC_SCHOLAR_KEY", False),
     "Google Books": (buscar_livros, "GOOGLE_BOOKS_KEY", False),
 }
@@ -504,7 +520,7 @@ def pesquisar(expressao, nomes, ini, fim, n, credenciais, estrito=False):
 # ---------------------------------------------------------------------------
 # Google Scholar sem chave: link para o navegador e importação de BibTeX
 # ---------------------------------------------------------------------------
-IMPORTADO = "Google Scholar (importado)"
+IMPORTADO = "Importado (BibTeX)"
 
 
 def links_scholar(expressao: str, ini: int, fim: int) -> list[tuple[str, str]]:
@@ -551,6 +567,7 @@ def importar_bibtex(texto: str) -> list[Obra]:
             titulo=titulo, autores=autores, link=link, link_busca=link_busca,
             ano=extrair_ano(en.get("year")), veiculo=veiculo, doi=doi,
             tipo="Livro" if en.get("ENTRYTYPE") == "book" else "", fontes=[IMPORTADO],
+            resumo=valor(en, "abstract"),
         ))
     if texto.strip() and not obras:
         raise ErroBusca("Nenhuma referência encontrada. Confira se o conteúdo está em BibTeX.")
@@ -588,7 +605,7 @@ def gerar_word(obras: list[Obra], expressao: str, periodo: str) -> bytes:
     estilo.font.name = "Calibri"
     estilo.font.size = Pt(11)
     for nome in ("Title", "Heading 1"):
-        doc.styles[nome].font.color.rgb = RGBColor(0xD6, 0x00, 0x2A)
+        doc.styles[nome].font.color.rgb = RGBColor(0, 0, 0)
     doc.add_heading("eBIBLIO", level=0)
     doc.add_paragraph().add_run("Levantamento bibliográfico").bold = True
     doc.add_paragraph(f"Expressão de busca: {limpar(expressao)}\n"
@@ -612,6 +629,8 @@ def gerar_word(obras: list[Obra], expressao: str, periodo: str) -> bytes:
             adicionar_link(p, o.link)
         else:
             p.add_run("Não disponível")
+        rotulo = "Trecho (não é o resumo completo)" if o.resumo_e_trecho and o.resumo else "Resumo"
+        campo(rotulo, o.resumo or SEM_RESUMO)
         campo("Fonte(s) da busca", ", ".join(o.fontes))
 
     buffer = io.BytesIO()
@@ -633,9 +652,34 @@ LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 430 100">
  fill="#1C1C1E" font-weight="800">BIBLIO</tspan></text>
 </svg>"""
 
+def ondas(desloc_x: int, desloc_y: int, giro: int) -> str:
+    """Desenha um feixe de linhas finas e devolve como imagem para o CSS."""
+    linhas = "".join(
+        f'<path d="M{i * 22} 0 C {i * 22 + 40} 170, {330 + i * 6} {190 + i * 14}, 600 {250 + i * 22}"/>'
+        for i in range(12))
+    svg = ('<svg xmlns="http://www.w3.org/2000/svg" width="600" height="600" viewBox="0 0 600 600">'
+           f'<g transform="rotate({giro} 300 300) translate({desloc_x} {desloc_y})" fill="none" '
+           f'stroke="#D6002A" stroke-opacity="0.13" stroke-width="1">{linhas}</g></svg>')
+    return 'url("data:image/svg+xml;base64,' + base64.b64encode(svg.encode()).decode() + '")'
+
+
+FUNDO = f"""
+<style>
+.stApp {{
+    background-color: #FFFFFF;
+    background-image: {ondas(0, 0, 0)},
+        {ondas(0, 0, 180)},
+        radial-gradient(circle at 100% 0%, rgba(214, 0, 42, .07), transparent 38%),
+        radial-gradient(circle at 0% 100%, rgba(214, 0, 42, .05), transparent 35%);
+    background-position: right top, left bottom, 0 0, 0 0;
+    background-repeat: no-repeat;
+    background-attachment: fixed;
+}}
+</style>
+"""
+
 CSS = """
 <style>
-.stApp { background: #FFFFFF; }
 header[data-testid="stHeader"] { background: transparent; }
 .block-container { max-width: 980px; padding-top: 2.5rem; }
 .topo { text-align: center; padding: .5rem 0 1.6rem; }
@@ -670,6 +714,19 @@ div[data-testid="stFormSubmitButton"] button:hover {
 div[data-testid="stFormSubmitButton"] button * { color: #FFFFFF !important; }
 div[data-testid="stExpander"] details { border-radius: 14px; border-color: #F1D3D8; }
 a, div[data-testid="stMarkdownContainer"] a { color: #D6002A; }
+h3 { border-left: none !important; padding-left: 0 !important; font-weight: 700; }
+h3::after { content: ""; display: block; width: 42px; height: 3px; margin-top: .45rem;
+            border-radius: 3px; background: #D6002A; }
+div[data-testid="stForm"] { background: rgba(255, 255, 255, .93); border-top: 4px solid #D6002A; }
+div[data-testid="stExpander"] details { background: #FFFFFF; }
+section[data-testid="stSidebar"] { border-right: 1px solid #F1D3D8;
+                                   box-shadow: 6px 0 28px rgba(214, 0, 42, .05); }
+[class*="st-key-card_"] { background: #FFFFFF; border-radius: 18px; border-color: #F1D3D8;
+    transition: box-shadow .2s, transform .2s; }
+[class*="st-key-card_"]:hover { transform: translateY(-2px);
+    box-shadow: 0 10px 28px rgba(214, 0, 42, .10); }
+.rodape { text-align: center; color: #9A9AA0; font-size: .75rem; letter-spacing: .2em;
+          padding-top: 2.5rem; }
 </style>
 """
 
@@ -686,7 +743,7 @@ def icone() -> Image.Image:
 
 def cabecalho() -> None:
     logo = base64.b64encode(LOGO_SVG.encode()).decode()
-    st.markdown(CSS, unsafe_allow_html=True)
+    st.markdown(FUNDO + CSS, unsafe_allow_html=True)
     st.markdown(
         f'<div class="topo"><img src="data:image/svg+xml;base64,{logo}" alt="eBIBLIO">'
         '<p>Sua bibliografia em poucos cliques</p><div class="traco"></div></div>',
@@ -717,7 +774,7 @@ def main() -> None:
         rotulos = {"Google Scholar": "Google Scholar automático (exige SerpApi)"}
         nomes = [n for n, (_, chave, obrigatoria) in FONTES.items() if st.checkbox(
             rotulos.get(n, n),
-            value=n == "Crossref" or (obrigatoria and bool(segredo(chave))))]
+            value=n in ("Crossref", "SciELO") or (obrigatoria and bool(segredo(chave))))]
         por_fonte = st.slider("Resultados por fonte (e por alternativa OU)", 5, 60, 20, step=5)
         estrito = st.checkbox(
             "Filtro rigoroso",
@@ -726,7 +783,8 @@ def main() -> None:
         credenciais = {}
         with st.expander("Chaves de acesso"):
             st.caption("Deixe em branco para usar o que estiver em secrets.toml.")
-            for nome, (_, chave, obrigatoria) in FONTES.items():
+            campos = {chave: obrigatoria for _, chave, obrigatoria in FONTES.values()}
+            for chave, obrigatoria in campos.items():
                 digitado = st.text_input(
                     f"{chave} ({'necessária para essa fonte' if obrigatoria else 'opcional'})",
                     type="default" if chave == "CROSSREF_EMAIL" else "password")
@@ -762,20 +820,21 @@ def main() -> None:
                 obras, avisos = pesquisar(expressao, nomes, int(ini), int(fim),
                                           por_fonte, credenciais, estrito)
             st.session_state["resultado"] = {
-                "obras": obras, "avisos": avisos, "links": links,
+                "obras": obras, "avisos": avisos, "links": links, "scielo": link_scielo(expressao),
                 "expressao": expressao, "ini": int(ini), "fim": int(fim)}
         except ErroBusca as exc:
             st.error(str(exc))
 
     resultado = st.session_state.get("resultado")
     if resultado:
-        st.subheader("Pesquisar no Google Scholar")
+        st.subheader("Abrir a busca nos sites")
         for q, url in resultado["links"]:
             st.link_button(f"Abrir no Google Scholar: {escapar_md(q)}", url)
+        st.link_button("Abrir na SciELO", resultado["scielo"])
         for aviso in resultado["avisos"]:
             st.warning(aviso)
 
-    st.subheader("Importar referências do Google Scholar")
+    st.subheader("Importar referências (Google Scholar ou SciELO)")
     st.markdown(
         "- **Sem login:** em cada resultado, clique em **Citar** e em **BibTeX**, "
         "copie o texto e cole abaixo (pode colar vários, um após o outro).\n"
@@ -824,7 +883,7 @@ def main() -> None:
         mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 
     for i, o in enumerate(obras, 1):
-        with st.container(border=True):
+        with st.container(border=True, key=f"card_{i}"):
             st.markdown(f"**{i}\\. {escapar_md(o.titulo)}**")
             st.caption(escapar_md(" · ".join(filter(None, [
                 "; ".join(o.autores) or "Autor não informado",
@@ -833,7 +892,14 @@ def main() -> None:
                 rotulo = "Buscar pelo título" if o.link_busca else "Abrir"
                 url = o.link.replace("(", "%28").replace(")", "%29")
                 st.markdown(f"[{rotulo}]({url})")
+            nome_resumo = "Ver trecho" if o.resumo_e_trecho and o.resumo else "Ver resumo"
+            if o.resumo:
+                with st.expander(nome_resumo):
+                    st.markdown(escapar_md(o.resumo))
+            else:
+                st.caption(SEM_RESUMO)
 
 
 if __name__ == "__main__":
     main()
+    st.markdown('<div class="rodape">eBIBLIO</div>', unsafe_allow_html=True)
